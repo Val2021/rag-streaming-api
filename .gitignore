@@ -49,3 +49,9 @@ huggingface/
 
 # Local ingestion state
 .ingest_checkpoint.json
+
+# MLflow
+mlflow.db
+mlflow.db-*
+mlruns/
+mlartifacts/

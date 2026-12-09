@@ -4,7 +4,7 @@ from qdrant_client.models import Distance, VectorParams
 from app.core.settings import settings
 
 
-def main() -> None:
+def ensure_collection() -> None:
     client = QdrantClient(
         url=settings.qdrant_url,
         api_key=settings.qdrant_api_key,
@@ -35,4 +35,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    ensure_collection()

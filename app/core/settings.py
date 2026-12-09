@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     collection_name: str = "mental_health_knowledge_base"
 
     # Embeddings
-    embedding_model: str = "cohere/embed-v4.0"
+    #embedding_model: str = "cohere/embed-v4.0"
+    embedding_model: str = "rag-embeddings"
+    embedding_url: str
     embedding_dimension: int = 1536
 
     # Retrieval

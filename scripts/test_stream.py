@@ -10,7 +10,7 @@ payload = {
         "Quais habilidades de comunicação são importantes "
         "no cuidado em saúde mental?"
     ),
-    "model": "azure/gpt-5-mini",
+    "model": "rag-chat",
     "limit": 5,
 }
 
