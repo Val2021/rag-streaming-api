@@ -10,29 +10,30 @@ def ensure_collection() -> None:
         api_key=settings.qdrant_api_key,
     )
 
-    if client.collection_exists(
-        collection_name=settings.collection_name
-    ):
-        print(
-            f"Collection '{settings.collection_name}' already exists. Deleting..."
-        )
-
-        client.delete_collection(
+    try:
+        if client.collection_exists(
             collection_name=settings.collection_name
+        ):
+            print(
+                f"Collection '{settings.collection_name}' "
+                "already exists. Preserving existing data."
+            )
+            return
+
+        client.create_collection(
+            collection_name=settings.collection_name,
+            vectors_config=VectorParams(
+                size=settings.embedding_dimension,
+                distance=Distance.COSINE,
+            ),
         )
 
-    client.create_collection(
-        collection_name=settings.collection_name,
-        vectors_config=VectorParams(
-            size=settings.embedding_dimension,
-            distance=Distance.COSINE,
-        ),
-    )
+        print(
 
-    print(
-        f"Collection '{settings.collection_name}' created successfully."
-    )
-
+            f"Collection '{settings.collection_name}' created successfully."
+        )
+    finally:
+            client.close()
 
 if __name__ == "__main__":
     ensure_collection()
