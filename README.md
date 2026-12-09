@@ -1,198 +1,258 @@
 # RAG Streaming API
 
-FastAPI-based chatbot API using **Retrieval-Augmented Generation (RAG)**, **Qdrant**, an OpenAI-compatible endpoint, and **Server-Sent Events (SSE)** for streaming responses.
+FastAPI-based chatbot API using **Retrieval-Augmented Generation (RAG)**, **Qdrant**, **Prefect**, **MLflow AI Gateway**, and **Server-Sent Events (SSE)** for streaming responses.
 
 The application retrieves relevant chunks from a vector database, uses them as context, and generates grounded answers with the selected LLM.
 
 ---
 
+## Architecture overview
+
+```mermaid
+flowchart TD
+    subgraph OFF["OFFLINE — Prefect ingestion pipeline"]
+        direction TB
+        PDF[PDF documents] --> CH[Docling + HybridChunker]
+        CH --> EMB["MLflow AI Gateway / Cohere embeddings"]
+        EMB --> UP[Batch upsert]
+    end
+
+    DB[(Qdrant — vectors + metadata)]
+    UP --> DB
+
+    subgraph ON["ONLINE — FastAPI RAG pipeline"]
+        direction TB
+        Q[User question] --> API[FastAPI]
+        API --> QE["MLflow AI Gateway / Cohere query embedding"]
+        QE --> RET[Similarity search]
+        RET --> CTX[Top-K chunks + context]
+        CTX --> GEN["MLflow AI Gateway / Gemini generation"]
+        GEN --> SSE[SSE streaming response]
+    end
+
+    RET -->|Query vector| DB
+    DB -->|Matching chunks| RET
+
+    classDef offline fill:#e8eefb,stroke:#5276b5,color:#172b4d
+    classDef online fill:#e5f5eb,stroke:#40845c,color:#173b29
+    classDef storage fill:#fce8eb,stroke:#bc5368,color:#602132
+    class PDF,CH,EMB,UP offline
+    class Q,API,QE,RET,CTX,GEN,SSE online
+    class DB storage
+```
+
+The offline pipeline indexes documents independently of API requests. The online pipeline retrieves the indexed content and generates streaming answers. Both use MLflow AI Gateway for model calls and share the Qdrant collection. Prefect is not required to serve API requests after ingestion.
+
+---
+
 ## Run locally
 
-Requirements:
+### 1. Prerequisites and installation
 
-- Python 3.14
-- [uv](https://docs.astral.sh/uv/)
-- access to a Qdrant instance, such as [Qdrant Cloud](https://cloud.qdrant.io/), where you can create a cluster and obtain the Qdrant URL and API key
-- access to the configured embedding and LLM endpoint
-
-After cloning the repository:
+- Python 3.14 and [uv](https://docs.astral.sh/uv/)
+- A Qdrant instance (for example, [Qdrant Cloud](https://cloud.qdrant.io/))
+- A Cohere API key for embeddings and a Google Gemini API key for generation
+- Local access to Prefect and MLflow AI Gateway
 
 ```bash
 git clone https://github.com/Val2021/rag-streaming-api.git
 cd rag-streaming-api
-```
-
-Ensure Python 3.14 is available through `uv`:
-
-```bash
 uv python install 3.14
-```
-
-Install the project dependencies:
-
-```bash
 uv sync --frozen
-```
-
-`uv` creates the project virtual environment and uses a Python version compatible with the range defined in `pyproject.toml`.
-
-Create the local environment file from the provided example:
-
-```bash
 cp .env.example .env
 ```
 
-Fill in `.env` with the required credentials and service configuration.
+Run the following commands from the repository root. Keep each long-running service in a separate terminal.
 
-Place the source PDF files inside:
+### 2. Start and configure MLflow AI Gateway
 
-```text
-data/
-```
-
-Create the Qdrant collection:
+In a separate terminal, start MLflow. An isolated environment can be used for the gateway and its LiteLLM provider integration:
 
 ```bash
-uv run python scripts/create_collection.py
+uvx --from 'mlflow==3.18.0' --with litellm mlflow server --host 127.0.0.1 --port 5000 --backend-store-uri sqlite:///mlflow.db
 ```
 
-> The collection creation script recreates the configured collection if it already exists.
+Open [MLflow UI](http://localhost:5000). In the AI Gateway section, configure the provider credentials and create these endpoints:
 
-### Validate document processing
+| Endpoint name | Provider | Model |
+| --- | --- | --- |
+| `rag-embeddings` | Cohere | `embed-v4.0` |
+| `rag-chat` | Google Gemini | A Gemini Flash-Lite model available to your account |
 
-Before generating embeddings, inspect the chunking pipeline:
+Use your own provider API keys in the gateway. The application uses the endpoint names rather than provider credentials directly. The embedding endpoint must return 1536-dimensional vectors. Keep MLflow running during ingestion and API requests.
+
+### 3. Configure Qdrant and the application
+
+Create a Qdrant Cloud cluster (or use an existing instance), obtain its URL and API key, and update `.env`. The following is an example for a dedicated lab collection:
+
+```dotenv
+QDRANT_URL=https://your-cluster-url
+QDRANT_API_KEY=your-qdrant-api-key
+COLLECTION_NAME=mental_health_knowledge_base_prefect
+EMBEDDING_URL=http://localhost:5000/gateway/rag-embeddings/mlflow/invocations
+EMBEDDING_MODEL=cohere/embed-v4.0
+EMBEDDING_DIMENSION=1536
+LLM_BASE_URL=http://localhost:5000/gateway/mlflow/v1
+LLM_API_KEY=unused
+LLM_DEFAULT_MODEL=rag-chat
+RETRIEVAL_TOP_K=5
+```
+
+`LLM_API_KEY=unused` is a placeholder for the OpenAI-compatible client when the local gateway does not require authentication. Do not commit `.env`, provider credentials, MLflow databases or local checkpoint files.
+
+Place your source PDFs in `data/`. The ingestion pipeline processes PDF files from this directory. Use documents you are authorized to send to the configured model providers.
+
+### 4. Start Prefect locally
+
+Create a local profile once and configure it to use the local server:
 
 ```bash
-uv run python scripts/ingest.py --dry-run
+uv run prefect profile create local
+uv run prefect profile use local
+uv run prefect config set PREFECT_API_URL=http://127.0.0.1:4200/api
 ```
 
-This processes the PDFs and displays sample chunks without generating embeddings or uploading data to Qdrant.
-
-### Validate embedding generation
-
-Before running the complete ingestion, verify that the embedding endpoint is working and that the returned vector dimension matches the Qdrant collection configuration:
+If the profile already exists, skip the creation command. Start the server in its own terminal:
 
 ```bash
-uv run python scripts/test_embedding.py
+uv run prefect -p local server start
 ```
 
-The expected embedding dimension is:
+Open [Prefect UI](http://localhost:4200). No Prefect Cloud account is required for this local setup.
 
-```text
-1536
-```
+### 5. Validate ingestion prerequisites (optional)
 
-### Run the ingestion pipeline
-
-Once document processing and embedding generation have been validated:
+From another terminal, verify the embedding endpoint:
 
 ```bash
-uv run python scripts/ingest.py
+uv run python -m scripts.test_embedding
 ```
 
-This executes the complete ingestion flow:
+Expected vector dimension: `1536`.
 
-```text
-PDF documents
-      ↓
-Docling
-      ↓
-HybridChunker
-      ↓
-filtered chunks
-      ↓
-embedding generation
-      ↓
-Qdrant
-```
-
-If the embedding endpoint returns an HTTP `429` rate-limit error, the script saves its progress in `.ingest_checkpoint.json`.
-
-Running the same command again:
+Inspect document processing without generating embeddings or uploading points:
 
 ```bash
-uv run python scripts/ingest.py
+uv run python -m scripts.ingest --dry-run
 ```
 
-automatically resumes from the saved checkpoint.
+The dry run displays sample chunks and appears in Prefect as a flow run. Only the document-processing task is executed.
 
-### Validate retrieval from Qdrant
-
-After ingestion is complete, verify that the stored vectors can be retrieved correctly:
+The collection is automatically prepared by the full ingestion flow. To prepare it separately, run:
 
 ```bash
-uv run python scripts/test_retrieval.py
+uv run python -m scripts.create_collection
 ```
 
-This test generates an embedding for a sample query, searches Qdrant and displays the most relevant chunks and their similarity scores.
+An existing collection is preserved, not deleted. Use a collection compatible with the configured embedding dimension and cosine distance.
 
-### Start the API
+### 6. Run the ingestion pipeline
 
-After the collection has been populated and retrieval has been validated:
+Choose one of the following execution methods. Do not run both against the same collection concurrently.
+
+#### Option A — Command line
 
 ```bash
-uv run uvicorn app.main:app --reload
+uv run python -m scripts.ingest
 ```
 
-Swagger documentation will be available at:
+The flow is registered in the local Prefect server and can be monitored in its UI.
 
-```text
-http://127.0.0.1:8000/docs
-```
+#### Option B — Prefect UI deployment
 
-### Validate streaming
-
-With the API running, test the complete RAG flow:
+In a separate terminal, register and serve the ingestion deployment:
 
 ```bash
-uv run python scripts/test_stream.py
+uv run python -m workflows.serve_ingestion
 ```
 
-This validates:
+Keep this process running. In [Prefect UI](http://localhost:4200):
 
-```text
-query
-→ embedding
-→ Qdrant retrieval
-→ LLM generation
-→ SSE streaming
+1. Open **Deployments** and select `rag-ingestion-local` (under the `rag-ingestion` flow).
+2. Select **Run** and set `dry_run` to `false` and `start` to `0`.
+3. Submit the run for immediate execution.
+4. Open the flow run to inspect its graph, task states, duration and logs.
+
+No separate worker or work pool is needed for this served deployment.
+
+The full flow validates the embedding gateway, ensures the Qdrant collection exists, processes PDFs, generates embeddings in batches of 32 and upserts the resulting points into Qdrant. Progress is saved after successful batches. See [Ingestion and checkpoint recovery](#ingestion-and-checkpoint-recovery).
+
+### 7. Observe and verify ingestion
+
+- **Prefect:** [http://localhost:4200](http://localhost:4200) — open the `rag-ingestion` flow run to inspect task states and logs (`validate-embedding-api`, `ensure-collection`, `process-documents`, `generate-embeddings`, `upsert-qdrant`).
+- **MLflow:** [http://localhost:5000](http://localhost:5000) — inspect AI Gateway endpoint logs/traces for model requests, errors, latency and token usage where available. These are gateway-level traces, not a complete trace of every RAG stage.
+- **Qdrant:** [Qdrant Cloud](https://cloud.qdrant.io/) — open your cluster and collection to inspect points, vectors and metadata. In the Qdrant console, obtain the exact count (replace the collection name if necessary):
+
+```http
+POST collections/mental_health_knowledge_base_prefect/points/count
+{
+  "exact": true
+}
 ```
+
+Compare the count with the number of chunks reported by Prefect for a fresh collection. The expected count depends on your PDFs.
+
+Validate retrieval:
+
+```bash
+uv run python -m scripts.test_retrieval
+```
+
+### 8. Start and test the API
+
+Keep MLflow and Qdrant available. Prefect is not required for serving API requests after ingestion.
+
+```bash
+uv run uvicorn app.main:app --reload --port 8000
+```
+
+Open [Swagger UI](http://localhost:8000/docs) or [ReDoc](http://localhost:8000/redoc). In Swagger, use **Try it out** to test `/health`, `/chat/models`, `/search` and `/chat/stream`. Select `rag-chat` when a generation model is requested. Use the request schemas displayed by Swagger.
+
+For incremental SSE output, use the streaming test in a terminal:
+
+```bash
+uv run python -m scripts.test_stream
+```
+
+### Local interfaces
+
+| Service | URL | Purpose |
+| --- | --- | --- |
+| Prefect | [http://localhost:4200](http://localhost:4200) | Ingestion orchestration and monitoring |
+| MLflow | [http://localhost:5000](http://localhost:5000) | AI Gateway configuration and model-call observability |
+| FastAPI / Swagger | [http://localhost:8000/docs](http://localhost:8000/docs) | Interactive API testing |
+| ReDoc | [http://localhost:8000/redoc](http://localhost:8000/redoc) | API reference |
+| Qdrant Cloud | [https://cloud.qdrant.io/](https://cloud.qdrant.io/) | Vector storage inspection |
+
 ---
 
 ## Architecture
 
 ### Ingestion flow
 
-```text
-PDF documents
-      ↓
-Docling
-      ↓
-HybridChunker
-      ↓
-filtered chunks
-      ↓
-embedding generation
-      ↓
-Qdrant
+```mermaid
+flowchart TD
+    A[Validate MLflow embedding endpoint] --> B[Ensure Qdrant collection]
+    B --> C[Process PDFs with Docling and HybridChunker]
+    C --> D[Generate embeddings via MLflow AI Gateway / Cohere]
+    D --> E[Upsert points into Qdrant]
+    E --> F[Save checkpoint]
+    F -->|Next batch| D
+    F -->|All batches complete| G[Clear checkpoint]
 ```
+
+Prefect orchestrates this offline flow and records task execution and logs.
 
 ### Runtime RAG flow
 
-```text
-User question
-      ↓
-query embedding
-      ↓
-Qdrant similarity search
-      ↓
-Top-K chunks
-      ↓
-context construction
-      ↓
-LLM
-      ↓
-SSE streaming response
+```mermaid
+flowchart TD
+    A[User question] --> B[FastAPI]
+    B --> C[MLflow AI Gateway / Cohere query embedding]
+    C --> D[Qdrant similarity search]
+    D --> E[Top-K chunks and context construction]
+    E --> F[MLflow AI Gateway / Gemini generation]
+    F --> G[SSE streaming response]
 ```
 
 Retrieval happens before generation. The LLM receives only the chunks selected by the retriever.
@@ -227,6 +287,9 @@ Retrieval happens before generation. The LLM receives only the chunks selected b
 │   ├── test_embedding.py
 │   ├── test_retrieval.py
 │   └── test_stream.py
+├── workflows
+│   ├── first_flow.py
+│   └── serve_ingestion.py
 ├── tests
 ├── Dockerfile
 ├── pyproject.toml
@@ -418,11 +481,15 @@ OpenAI documents that its models can understand and generate text in multiple la
 
 ---
 
-### OpenAI-compatible client
+### Prefect orchestration
 
-The application uses `AsyncOpenAI` with a configurable `base_url`.
+Prefect orchestrates ingestion independently of the online API. The local deployment uses `ingest.serve()` and exposes flow runs, task states, logs and execution durations in the Prefect UI.
 
-This allows both embedding and generation models to be accessed through a common OpenAI-compatible interface.
+### MLflow AI Gateway
+
+MLflow centralizes access to the embedding and generation providers. Embeddings use an asynchronous `httpx` client with the endpoint-specific invocation URL. Generation uses `AsyncOpenAI` with the gateway's OpenAI-compatible chat API and supports streaming. Provider credentials are configured in the gateway rather than embedded in application code.
+
+Gateway logs provide visibility into model calls. End-to-end RAG tracing and quality evaluation are separate future improvements.
 
 ---
 
@@ -442,39 +509,23 @@ This allows the API to send the response progressively while the model is still 
 
 ## Ingestion and checkpoint recovery
 
-The ingestion pipeline runs as:
+Embeddings are generated in batches of 32 chunks. Each point uses a deterministic UUID5 derived from the source filename and chunk ID. Reprocessing the same logical chunks updates existing points instead of creating new IDs.
+
+After a successful upsert, the next chunk index is saved in a collection-specific checkpoint:
 
 ```text
-PDF
-→ Docling
-→ HybridChunker
-→ embedding batches
-→ Qdrant
+.ingest_checkpoint_<collection_name>.json
 ```
 
-Embeddings are generated in batches of:
-
-```text
-32 chunks
-```
-
-If the embedding endpoint returns an HTTP `429` rate-limit error, the script stores its progress in:
-
-```text
-.ingest_checkpoint.json
-```
-
-After every successful batch, the next chunk index is saved.
-
-To continue after an interruption, run again:
+Embedding or upsert failures, including HTTP 429 responses, save the current batch position and fail the flow. To resume, run the same command again:
 
 ```bash
-uv run python scripts/ingest.py
+uv run python -m scripts.ingest
 ```
 
-The script automatically detects the checkpoint and resumes from the saved position.
+Alternatively, submit the Prefect deployment again with `dry_run=false` and `start=0`. The default start value loads the saved checkpoint. A positive `--start` explicitly selects a chunk offset.
 
-The checkpoint file is removed after a successful complete ingestion.
+The collection is preserved on subsequent runs, and the checkpoint is removed after successful completion. Document processing runs again on resume, so the source PDFs, chunking configuration and ordering must remain unchanged. The checkpoint is local to the execution environment; do not delete the collection while relying on a saved checkpoint.
 
 ---
 
@@ -483,44 +534,28 @@ The checkpoint file is removed after a successful complete ingestion.
 Embedding integration:
 
 ```bash
-uv run python scripts/test_embedding.py
+uv run python -m scripts.test_embedding
 ```
 
 Retrieval:
 
 ```bash
-uv run python scripts/test_retrieval.py
+uv run python -m scripts.test_retrieval
 ```
 
 Streaming:
 
 ```bash
-uv run python scripts/test_stream.py
+uv run python -m scripts.test_stream
 ```
 
 ---
 
 ## Possible improvements
 
-### Deterministic Qdrant IDs
+### Ingestion robustness and evaluation
 
-The current ingestion process generates point IDs with:
-
-```python
-uuid4()
-```
-
-This guarantees unique IDs, but rerunning the full ingestion against the same collection may create duplicate logical chunks.
-
-A possible improvement would be to generate deterministic IDs, for example:
-
-```text
-UUID5(source + chunk_id)
-```
-
-or a stable content hash.
-
-This would make the ingestion process idempotent.
+Future improvements include validating existing collection schemas, detecting changes to source documents before resuming, removing stale chunks after document updates, and adding end-to-end RAG tracing and quality evaluation with MLflow.
 
 ---
 
@@ -583,4 +618,4 @@ AI was used as a supporting tool during development, mainly for:
 
 All suggestions were reviewed and adapted before being incorporated into the project.
 
-The implementation was validated through local tests, retrieval tests, streaming tests, and the deployed API.
+The project has been exercised through local ingestion, embedding and streaming tests. The updated setup instructions should also be validated from a clean environment.
