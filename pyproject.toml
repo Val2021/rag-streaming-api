@@ -7,7 +7,10 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "docling>=2.142.1",
     "fastapi>=0.162.0",
+    "litellm>=1.113.0",
+    "mlflow[genai]>=3.18.0",
     "openai>=3.39.0",
+    "prefect>=3.9.6",
     "qdrant-client>=1.20.0",
     "requests>=2.34.2",
     "transformers>=5.21.0",

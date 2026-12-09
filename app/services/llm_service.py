@@ -6,10 +6,8 @@ from app.core.settings import settings
 from app.models.document import Document
 from app.rag.prompts import SYSTEM_PROMPT
 
-
 AVAILABLE_MODELS = {
-    "azure/gpt-5-mini",
-    "azure/gpt-6-luna",
+    "rag-chat",
 }
 
 
@@ -85,6 +83,8 @@ class LLMService:
         )
 
         async for chunk in stream:
+            if not chunk.choices:
+                continue
             delta = chunk.choices[0].delta.content
 
             if delta:

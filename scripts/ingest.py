@@ -3,8 +3,10 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from uuid import uuid4
-from openai import RateLimitError
+import httpx
+from uuid import uuid5, NAMESPACE_URL
+from prefect import flow, task, get_run_logger
+from prefect.cache_policies import NO_CACHE
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct
@@ -12,6 +14,7 @@ from qdrant_client.models import PointStruct
 from app.core.settings import settings
 from app.rag.embedder import Embedder
 from app.rag.ingestion import DocumentIngestionService
+from scripts.create_collection import ensure_collection
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,7 +25,10 @@ logger = logging.getLogger(__name__)
 
 
 BATCH_SIZE = 32
-CHECKPOINT_FILE = Path(".ingest_checkpoint.json")
+#CHECKPOINT_FILE = Path(".ingest_checkpoint.json")
+CHECKPOINT_FILE = Path(
+    f".ingest_checkpoint_{settings.collection_name}.json"
+)
 
 def save_checkpoint(next_start: int) -> None:
     CHECKPOINT_FILE.write_text(
@@ -46,14 +52,96 @@ def clear_checkpoint() -> None:
     if CHECKPOINT_FILE.exists():
         CHECKPOINT_FILE.unlink()
 
+@task(name="validate-embedding-api", cache_policy=NO_CACHE)
+async def validate_embedding_api() -> None:
+    logger = get_run_logger()
 
-async def ingest(dry_run: bool = False, start: int = 0,) -> None:
-    data_dir = Path("data")
-
-    ingestion_service = DocumentIngestionService()
     embedder = Embedder()
 
-    chunks = ingestion_service.process_directory(data_dir)
+    embedding = await embedder.embed_text(
+        "AI Gateway connectivity test."
+    )
+
+    if len(embedding) != settings.embedding_dimension:
+        raise ValueError(
+            f"Invalid embedding dimension: {len(embedding)}"
+        )
+
+    logger.info(
+        "AI Gateway validated successfully. Dimensions: %s",
+        len(embedding),
+    )
+
+@task(name="ensure-collection", cache_policy=NO_CACHE)
+def prepare_collection() -> None:
+    ensure_collection()
+
+@task(name="process-documents", cache_policy=NO_CACHE)
+def process_documents(data_dir: Path):
+    ingestion_service = DocumentIngestionService()
+
+    return ingestion_service.process_directory(data_dir)
+
+@task(name="generate-embeddings", cache_policy=NO_CACHE)
+async def generate_embeddings(
+    embedder: Embedder,
+    texts: list[str],
+) -> list[list[float]]:
+
+    embeddings = await embedder.embed_texts(texts)
+
+    if len(embeddings) != len(texts):
+        raise ValueError(
+            f"Expected {len(texts)} embeddings, "
+            f"received {len(embeddings)}."
+        )
+
+    for index, vector in enumerate(embeddings):
+        if len(vector) != settings.embedding_dimension:
+            raise ValueError(
+                f"Invalid dimension at index {index}: "
+                f"{len(vector)}"
+            )
+
+    return embeddings
+
+@task(name="upsert-qdrant", cache_policy=NO_CACHE)
+def upsert_qdrant(
+    client: QdrantClient,
+    points: list[PointStruct],
+) -> None:
+
+    client.upsert(
+        collection_name=settings.collection_name,
+        points=points,
+        wait=True,
+    )
+
+
+@flow(name="rag-ingestion", log_prints=True)
+async def ingest(dry_run: bool = False, start: int = 0,) -> None:
+    logger = get_run_logger()
+    data_dir = Path("data")
+
+    if start < 0:
+        raise ValueError("Start must be greater than or equal to 0.")
+
+    if not dry_run and start == 0:
+        checkpoint_start = load_checkpoint()
+
+        if checkpoint_start > 0:
+            start = checkpoint_start
+
+            logger.info(
+                "Resuming ingestion from checkpoint: %s",
+                start,
+            )
+
+    if not dry_run:
+        await validate_embedding_api()
+        prepare_collection()
+
+    chunks = process_documents(data_dir)
 
     logger.info("Total chunks generated: %s", len(chunks))
 
@@ -67,7 +155,8 @@ async def ingest(dry_run: bool = False, start: int = 0,) -> None:
             start,
             len(chunks),
         )
-        clear_checkpoint()
+        if not dry_run:
+            clear_checkpoint()
         return
 
     if dry_run:
@@ -80,6 +169,8 @@ async def ingest(dry_run: bool = False, start: int = 0,) -> None:
             print(chunk["text"][:500])
 
         return
+
+    embedder = Embedder()
 
     client = QdrantClient(
         url=settings.qdrant_url,
@@ -111,26 +202,31 @@ async def ingest(dry_run: bool = False, start: int = 0,) -> None:
         current_start = start + batch_start
 
         try:
-            embeddings = await embedder.embed_texts(texts)
+            embeddings = await generate_embeddings(embedder, texts)
 
-        except RateLimitError as exc:
+        except httpx.HTTPStatusError as exc:
             save_checkpoint(current_start)
 
-            logger.warning(
-                "Rate limit reached while generating embeddings. "
-                "HTTP status=%s | checkpoint=%s | error=%s",
-                exc.status_code,
-                current_start,
-                str(exc),
-            )
+            status_code = exc.response.status_code
+
+            if status_code == 429:
+                logger.warning(
+                    "Rate limit reached. Checkpoint: %s",
+                    current_start,
+                )
+            else:
+                logger.error(
+                    "AI Gateway HTTP error. Status=%s | Checkpoint=%s",
+                    status_code,
+                    current_start,
+                )
 
             logger.info(
-                "Ingestion stopped safely. "
-                "Run the script again later to resume from chunk %s.",
+                "Ingestion stopped. Resume from chunk %s.",
                 current_start,
             )
 
-            return
+            raise
 
         except Exception:
             save_checkpoint(current_start)
@@ -151,7 +247,12 @@ async def ingest(dry_run: bool = False, start: int = 0,) -> None:
         ):
             points.append(
                 PointStruct(
-                    id=str(uuid4()),
+                    id=str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            f"{chunk['metadata']['source']}:{chunk['metadata']['chunk_id']}",
+                        )
+                    ),
                     vector=embedding,
                     payload={
                         "text": chunk["text"],
@@ -161,10 +262,7 @@ async def ingest(dry_run: bool = False, start: int = 0,) -> None:
             )
 
         try:
-            client.upsert(
-                collection_name=settings.collection_name,
-                points=points,
-            )
+            upsert_qdrant(client, points)
 
         except Exception:
             save_checkpoint(current_start)
@@ -212,25 +310,14 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+
     if args.start < 0:
         parser.error("--start must be greater than or equal to 0")
-
-    start = args.start
-
-    if start == 0:
-        checkpoint_start = load_checkpoint()
-
-        if checkpoint_start > 0:
-            start = checkpoint_start
-            logger.info(
-                "Resuming ingestion from checkpoint: %s",
-                start,
-            )
 
     asyncio.run(
         ingest(
             dry_run=args.dry_run,
-            start=start,
+            start=args.start,
         )
     )
 

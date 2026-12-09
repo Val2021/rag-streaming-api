@@ -1,34 +1,35 @@
-from openai import AsyncOpenAI
+import httpx
 
 from app.core.settings import settings
 
 
 class Embedder:
     def __init__(self) -> None:
-        self.client = AsyncOpenAI(
-            api_key=settings.llm_api_key,
-            base_url=settings.llm_base_url,
-        )
-        self.model = settings.embedding_model
+        self.url = settings.embedding_url
+
 
     async def embed_text(self, text: str) -> list[float]:
-        response = await self.client.embeddings.create(
-            model=self.model,
-            input=text,
-        )
-
-        return response.data[0].embedding
+        embeddings = await self.embed_texts([text])
+        return embeddings[0]
 
     async def embed_texts(
         self,
         texts: list[str],
     ) -> list[list[float]]:
-        response = await self.client.embeddings.create(
-            model=self.model,
-            input=texts,
-        )
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                self.url,
+                json={
+                    "input": texts,
+                    "encoding_format": "float",
+                },
+            )
+
+            response.raise_for_status()
+            data = response.json()
 
         return [
-            item.embedding
-            for item in response.data
+            item["embedding"]
+            for item in data["data"]
         ]
