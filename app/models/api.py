@@ -10,7 +10,7 @@ class ChatRequest(BaseModel):
     )
 
     model: str = Field(
-        default="azure/gpt-5-mini",
+        default="rag-chat",
         description="LLM model used to generate the response.",
     )
 
